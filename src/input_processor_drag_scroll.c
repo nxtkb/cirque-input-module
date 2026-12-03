@@ -46,6 +46,7 @@ struct drag_scroll_config {
 	uint16_t scroll_curve_accel_multiplier;
 	uint16_t scroll_curve_accel_divisor;
 	bool scroll_inertia;
+	bool track_remainders;
 	uint16_t scroll_inertia_interval_ms;
 	uint8_t scroll_inertia_decay_percent;
 	uint32_t one_x_multiplier;
@@ -59,6 +60,8 @@ struct drag_scroll_data {
 	struct k_work_delayable inertia_work;
 	int32_t inertia_hwheel;
 	int32_t inertia_wheel;
+	struct zmk_pointing_accumulator drag_accumulator[2];
+	struct zmk_pointing_accumulator native_accumulator[2];
 };
 
 static int32_t clamp_to_i16(int64_t value)
@@ -103,40 +106,32 @@ static int64_t apply_scroll_curve(int64_t value, const struct drag_scroll_config
 
 static int32_t scale_scroll_value(struct input_event *event, uint32_t mul, uint32_t div,
 				  const struct drag_scroll_config *cfg,
-				  struct zmk_input_processor_state *state)
+				  struct zmk_pointing_accumulator *accumulator)
 {
 	if (div == 0U) {
 		div = 1U;
 	}
 
-	uint32_t speed_q16 = zmk_pointing_speed_get_multiplier_q16(ZMK_POINTING_SPEED_TARGET_SCROLL);
-	int64_t divisor = (int64_t)div * ZMK_POINTING_SPEED_Q16_SCALE;
-	int64_t value_mul = (int64_t)event->value * (int64_t)mul * (int64_t)speed_q16;
-
-	if (state != NULL && state->remainder != NULL) {
-		value_mul += *state->remainder;
+	if (!cfg->track_remainders) {
+		accumulator = NULL;
 	}
-
-	int64_t linear_scaled = value_mul / divisor;
+	struct zmk_pointing_gain gain = zmk_pointing_speed_get_gain(ZMK_POINTING_SPEED_TARGET_SCROLL);
+	int64_t linear_scaled = zmk_pointing_scale_q16(event->value, mul, div, gain, accumulator);
 	int64_t scaled = apply_scroll_curve(linear_scaled, cfg);
 
 	if (cfg->scroll_min_step > 0 && abs64(scaled) < cfg->scroll_min_step) {
-		if (state != NULL && state->remainder != NULL) {
-			*state->remainder = clamp_to_i16(value_mul);
+		if (accumulator) {
+			accumulator->remainder += linear_scaled * div * ZMK_POINTING_SPEED_Q16_SCALE;
 		}
 		return 0;
 	}
 
 	if (cfg->scroll_max_delta > 0 && abs64(scaled) > cfg->scroll_max_delta) {
 		scaled = scaled < 0 ? -(int64_t)cfg->scroll_max_delta : cfg->scroll_max_delta;
-		if (state != NULL && state->remainder != NULL) {
-			*state->remainder = 0;
+		if (accumulator) {
+			accumulator->remainder = 0;
 		}
 		return clamp_to_i16(scaled);
-	}
-
-	if (state != NULL && state->remainder != NULL) {
-		*state->remainder = clamp_to_i16(value_mul - (linear_scaled * divisor));
 	}
 
 	return clamp_to_i16(scaled);
@@ -238,6 +233,7 @@ static int drag_scroll_handle_event(const struct device *dev, struct input_event
 
 	ARG_UNUSED(param1);
 	ARG_UNUSED(param2);
+	ARG_UNUSED(state);
 
 	if (event->type != INPUT_EV_REL) {
 		return ZMK_INPUT_PROC_CONTINUE;
@@ -254,7 +250,9 @@ static int drag_scroll_handle_event(const struct device *dev, struct input_event
 	case INPUT_REL_HWHEEL: {
 		uint32_t native_mul = cfg->one_x_multiplier * NATIVE_WHEEL_SPEED_BOOST;
 		uint32_t native_div = cfg->one_x_divisor;
-		event->value = scale_scroll_value(event, native_mul, native_div, cfg, state);
+		unsigned int axis = event->code == INPUT_REL_HWHEEL ? 0 : 1;
+		event->value = scale_scroll_value(event, native_mul, native_div, cfg,
+						  &data->native_accumulator[axis]);
 		event->value = maybe_invert_scroll(event->value, cfg);
 		if (event->code == INPUT_REL_HWHEEL) {
 			schedule_inertia(data, event->value, 0);
@@ -270,7 +268,7 @@ static int drag_scroll_handle_event(const struct device *dev, struct input_event
 		event->code = INPUT_REL_HWHEEL;
 		uint32_t x_mul = cfg->one_x_multiplier;
 		uint32_t x_div = cfg->one_x_divisor;
-		event->value = scale_scroll_value(event, x_mul, x_div, cfg, state);
+		event->value = scale_scroll_value(event, x_mul, x_div, cfg, &data->drag_accumulator[0]);
 		event->value = maybe_invert_scroll(event->value, cfg);
 		schedule_inertia(data, event->value, 0);
 		break;
@@ -282,7 +280,7 @@ static int drag_scroll_handle_event(const struct device *dev, struct input_event
 		event->code = INPUT_REL_WHEEL;
 		uint32_t y_mul = cfg->one_x_multiplier;
 		uint32_t y_div = cfg->one_x_divisor;
-		event->value = scale_scroll_value(event, y_mul, y_div, cfg, state);
+		event->value = scale_scroll_value(event, y_mul, y_div, cfg, &data->drag_accumulator[1]);
 		event->value = -event->value;
 		event->value = maybe_invert_scroll(event->value, cfg);
 		schedule_inertia(data, 0, event->value);
@@ -329,6 +327,7 @@ static int drag_scroll_init(const struct device *dev)
 			DT_INST_PROP(n, scroll_curve_accel_multiplier),                            \
 		.scroll_curve_accel_divisor = DT_INST_PROP(n, scroll_curve_accel_divisor),         \
 		.scroll_inertia = DT_INST_PROP(n, scroll_inertia),                                 \
+		.track_remainders = DT_INST_PROP(n, track_remainders),                              \
 		.scroll_inertia_interval_ms = DT_INST_PROP(n, scroll_inertia_interval_ms),         \
 		.scroll_inertia_decay_percent = DT_INST_PROP(n, scroll_inertia_decay_percent),     \
 		.one_x_multiplier = DT_INST_PROP(n, one_x_multiplier),                             \

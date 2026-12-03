@@ -1,1 +1,6 @@
 rsource "drivers/Kconfig"
+
+config NXTKB_POINTING_SETTINGS
+	bool "Bluetooth configuration of pointing speeds"
+	depends on ZMK_BLE && ZMK_POINTING && ZMK_STUDIO && SETTINGS
+	depends on !ZMK_SPLIT || ZMK_SPLIT_ROLE_CENTRAL

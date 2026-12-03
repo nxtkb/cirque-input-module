@@ -10,4 +10,7 @@ target_sources(app PRIVATE
   src/behaviors/behavior_pointing_speed.c
   src/input_processor_drag_scroll.c
   src/input_processor_pointer_speed.c
+  src/input_processor_pointing_gain.c
 )
+
+target_sources_ifdef(CONFIG_NXTKB_POINTING_SETTINGS app PRIVATE src/pointing_settings_gatt.c)

@@ -12,6 +12,7 @@
 #include <zephyr/device.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/util.h>
 #if IS_ENABLED(CONFIG_SETTINGS)
 #include <zephyr/settings/settings.h>
@@ -75,6 +76,18 @@ struct pointing_speed_repeat_state {
 };
 
 static struct pointing_speed_repeat_state repeat_state;
+K_MUTEX_DEFINE(pointing_speed_lock);
+/* Input listeners only need the effective multiplier and can run while settings are saved. */
+static atomic_t active_gains[ZMK_POINTING_SPEED_TARGET_COUNT][POINTING_SPEED_ENDPOINT_COUNT] = {
+	[0 ... ZMK_POINTING_SPEED_TARGET_COUNT - 1] = {
+		[0 ... POINTING_SPEED_ENDPOINT_COUNT - 1] = ATOMIC_INIT(ZMK_POINTING_SPEED_Q16_SCALE),
+	},
+};
+
+static enum zmk_pointing_speed_target gain_target(enum zmk_pointing_speed_target target)
+{
+	return target == ZMK_POINTING_SPEED_TARGET_SCROLL ? target : ZMK_POINTING_SPEED_TARGET_POINTER;
+}
 
 #if IS_ENABLED(CONFIG_SETTINGS)
 #define POINTING_SPEED_SETTINGS_PATH "pointing_speed_v3/state"
@@ -136,21 +149,40 @@ static uint8_t clamp_speed_position(uint8_t position)
 
 uint8_t zmk_pointing_speed_get_position(enum zmk_pointing_speed_target target)
 {
-	struct pointing_speed_state *state = speed_state_for_target(target);
-
-	return clamp_speed_position(state->position);
+	k_mutex_lock(&pointing_speed_lock, K_FOREVER);
+	uint8_t position = clamp_speed_position(speed_state_for_target(target)->position);
+	k_mutex_unlock(&pointing_speed_lock);
+	return position;
 }
 
-uint32_t zmk_pointing_speed_get_multiplier_q16(enum zmk_pointing_speed_target target)
+static uint32_t multiplier_q16(const struct pointing_speed_state *state)
 {
-	struct pointing_speed_state *state = speed_state_for_target(target);
-
 	if (state->has_multiplier_override) {
 		return state->multiplier_q16;
 	}
 
-	return zmk_pointing_speed_multiplier_q16(zmk_pointing_speed_get_position(target),
+	return zmk_pointing_speed_multiplier_q16(clamp_speed_position(state->position),
 						 state->min_percent, state->max_percent);
+}
+
+static void publish_gain(enum zmk_pointing_speed_target target, int endpoint)
+{
+	atomic_set(&active_gains[gain_target(target)][endpoint],
+		   multiplier_q16(speed_state_for_target_and_endpoint(target, endpoint)));
+}
+
+uint32_t zmk_pointing_speed_get_multiplier_q16(enum zmk_pointing_speed_target target)
+{
+	return zmk_pointing_speed_get_gain(target).multiplier;
+}
+
+struct zmk_pointing_gain zmk_pointing_speed_get_gain(enum zmk_pointing_speed_target target)
+{
+	int endpoint = current_endpoint_index();
+	return (struct zmk_pointing_gain){
+		.multiplier = atomic_get(&active_gains[gain_target(target)][endpoint]),
+		.endpoint = endpoint,
+	};
 }
 
 #if IS_ENABLED(CONFIG_SETTINGS)
@@ -184,7 +216,9 @@ static int zmk_pointing_speed_save(void)
 static void pointing_speed_save_work_cb(struct k_work *work)
 {
 	ARG_UNUSED(work);
+	k_mutex_lock(&pointing_speed_lock, K_FOREVER);
 	zmk_pointing_speed_save();
+	k_mutex_unlock(&pointing_speed_lock);
 }
 
 K_WORK_DELAYABLE_DEFINE(pointing_speed_save_work, pointing_speed_save_work_cb);
@@ -207,10 +241,11 @@ static int pointing_speed_settings_set(const char *name, size_t len, settings_re
 		}
 
 		int rc = read_cb(cb_arg, &settings, sizeof(settings));
-		if (rc < 0) {
-			return rc;
+		if (rc != (int)sizeof(settings)) {
+			return rc < 0 ? rc : -EINVAL;
 		}
 
+		k_mutex_lock(&pointing_speed_lock, K_FOREVER);
 		for (int i = 0; i < POINTING_SPEED_ENDPOINT_COUNT; i++) {
 			pointer_speed_states[i].position =
 				clamp_speed_position(settings.endpoints[i].pointer_position);
@@ -229,7 +264,10 @@ static int pointing_speed_settings_set(const char *name, size_t len, settings_re
 				settings.endpoints[i].scroll_multiplier_q16, 0,
 				scroll_speed_states[i].min_percent, scroll_speed_states[i].max_percent);
 			scroll_speed_states[i].loaded = true;
+			publish_gain(ZMK_POINTING_SPEED_TARGET_POINTER, i);
+			publish_gain(ZMK_POINTING_SPEED_TARGET_SCROLL, i);
 		}
+		k_mutex_unlock(&pointing_speed_lock);
 
 		LOG_INF("Loaded per-endpoint pointing speed settings");
 
@@ -254,6 +292,7 @@ void zmk_pointing_speed_set_initial_position(enum zmk_pointing_speed_target targ
 		if (!state->loaded) {
 			state->position = clamp_speed_position(position);
 			state->has_multiplier_override = false;
+			publish_gain(target, i);
 		}
 	}
 }
@@ -264,19 +303,22 @@ void zmk_pointing_speed_set_range(enum zmk_pointing_speed_target target, uint16_
 	for (int i = 0; i < POINTING_SPEED_ENDPOINT_COUNT; i++) {
 		struct pointing_speed_state *state = speed_state_for_target_and_endpoint(target, i);
 
-		state->min_percent = min_percent;
-		state->max_percent = max_percent;
+		state->min_percent = MIN(min_percent, 100U);
+		state->max_percent = MAX(max_percent, 100U);
 		if (state->has_multiplier_override) {
 			state->multiplier_q16 = zmk_pointing_speed_adjust_multiplier_q16(
 				state->multiplier_q16, 0, state->min_percent, state->max_percent);
 		}
+		publish_gain(target, i);
 	}
 }
 
 void zmk_pointing_speed_adjust(enum zmk_pointing_speed_target target,
 			       enum zmk_pointing_speed_action action)
 {
-	struct pointing_speed_state *state = speed_state_for_target(target);
+	k_mutex_lock(&pointing_speed_lock, K_FOREVER);
+	int endpoint = current_endpoint_index();
+	struct pointing_speed_state *state = speed_state_for_target_and_endpoint(target, endpoint);
 
 	if (action == ZMK_POINTING_SPEED_ACTION_RESET) {
 		state->position = ZMK_POINTING_SPEED_DEFAULT_POSITION;
@@ -293,19 +335,102 @@ void zmk_pointing_speed_adjust(enum zmk_pointing_speed_target target,
 		state->has_multiplier_override = false;
 	} else if (action == ZMK_POINTING_SPEED_ACTION_FINE_PREV) {
 		state->multiplier_q16 = zmk_pointing_speed_adjust_multiplier_q16(
-			zmk_pointing_speed_get_multiplier_q16(target), -1, state->min_percent,
+			multiplier_q16(state), -1, state->min_percent,
 			state->max_percent);
 		state->has_multiplier_override = true;
 	} else if (action == ZMK_POINTING_SPEED_ACTION_FINE_NEXT) {
 		state->multiplier_q16 = zmk_pointing_speed_adjust_multiplier_q16(
-			zmk_pointing_speed_get_multiplier_q16(target), 1, state->min_percent,
+			multiplier_q16(state), 1, state->min_percent,
 			state->max_percent);
 		state->has_multiplier_override = true;
 	}
+	publish_gain(target, endpoint);
+	k_mutex_unlock(&pointing_speed_lock);
 
 	pointing_speed_schedule_save();
 	raise_trackpad_status_changed();
 }
+
+#if IS_ENABLED(CONFIG_NXTKB_POINTING_SETTINGS)
+static void read_profile(struct zmk_endpoint_instance endpoint, int index,
+			 struct zmk_pointing_speed_profile *profile)
+{
+	profile->transport = endpoint.transport;
+	profile->profile = endpoint.transport == ZMK_TRANSPORT_BLE ? endpoint.ble.profile_index : 0;
+	for (int target = 0; target < ZMK_POINTING_SPEED_TARGET_COUNT; target++) {
+		const struct pointing_speed_state *state = speed_state_for_target_and_endpoint(target, index);
+		profile->speed[target] = ((uint64_t)multiplier_q16(state) * 100 +
+			ZMK_POINTING_SPEED_Q16_SCALE / 2) / ZMK_POINTING_SPEED_Q16_SCALE;
+		profile->minimum[target] = state->min_percent;
+		profile->maximum[target] = state->max_percent;
+	}
+}
+
+void zmk_pointing_speed_read_profile(struct zmk_pointing_speed_profile *profile)
+{
+	k_mutex_lock(&pointing_speed_lock, K_FOREVER);
+	struct zmk_endpoint_instance endpoint = zmk_endpoint_get_selected();
+	read_profile(endpoint, zmk_endpoint_instance_to_index(endpoint), profile);
+	k_mutex_unlock(&pointing_speed_lock);
+}
+
+static void set_multiplier(struct pointing_speed_state *state, uint16_t percent)
+{
+	uint32_t value = (uint32_t)percent * ZMK_POINTING_SPEED_Q16_SCALE / 100;
+	uint8_t low = ZMK_POINTING_SPEED_MIN_POSITION;
+	uint8_t high = ZMK_POINTING_SPEED_MAX_POSITION;
+	while (low < high) {
+		uint8_t mid = (low + high) / 2;
+		if (zmk_pointing_speed_multiplier_q16(mid, state->min_percent, state->max_percent) < value) {
+			low = mid + 1;
+		} else {
+			high = mid;
+		}
+	}
+	state->position = low;
+	state->multiplier_q16 = value;
+	state->has_multiplier_override = true;
+}
+
+int zmk_pointing_speed_write_profile(const struct zmk_pointing_speed_profile *expected,
+				    const uint16_t speed[ZMK_POINTING_SPEED_TARGET_COUNT])
+{
+	k_mutex_lock(&pointing_speed_lock, K_FOREVER);
+	struct zmk_endpoint_instance endpoint = zmk_endpoint_get_selected();
+	int index = zmk_endpoint_instance_to_index(endpoint);
+	struct zmk_pointing_speed_profile current;
+	read_profile(endpoint, index, &current);
+	int rc = 0;
+	if (current.transport == ZMK_TRANSPORT_NONE || current.transport != expected->transport ||
+	    current.profile != expected->profile || current.speed[0] != expected->speed[0] ||
+	    current.speed[1] != expected->speed[1]) {
+		rc = -EAGAIN;
+	} else if (speed[0] < current.minimum[0] || speed[0] > current.maximum[0] ||
+		   speed[1] < current.minimum[1] || speed[1] > current.maximum[1]) {
+		rc = -EINVAL;
+	} else if (speed[0] != current.speed[0] || speed[1] != current.speed[1]) {
+		struct pointing_speed_state previous[] = {pointer_speed_states[index], scroll_speed_states[index]};
+		for (int target = 0; target < ZMK_POINTING_SPEED_TARGET_COUNT; target++) {
+			if (speed[target] != current.speed[target]) {
+				set_multiplier(speed_state_for_target_and_endpoint(target, index), speed[target]);
+			}
+		}
+		rc = zmk_pointing_speed_save();
+		if (rc < 0) {
+			pointer_speed_states[index] = previous[0];
+			scroll_speed_states[index] = previous[1];
+		} else {
+			publish_gain(ZMK_POINTING_SPEED_TARGET_POINTER, index);
+			publish_gain(ZMK_POINTING_SPEED_TARGET_SCROLL, index);
+		}
+	}
+	k_mutex_unlock(&pointing_speed_lock);
+	if (rc == 0) {
+		raise_trackpad_status_changed();
+	}
+	return rc;
+}
+#endif
 
 static bool is_fine_action(enum zmk_pointing_speed_action action)
 {

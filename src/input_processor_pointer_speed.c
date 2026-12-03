@@ -25,8 +25,13 @@ enum pointer_curve {
 	POINTER_CURVE_ADAPTIVE,
 };
 
+struct pointer_speed_data {
+	struct zmk_pointing_accumulator accumulator[2];
+};
+
 struct pointer_speed_config {
 	uint8_t initial_speed_position;
+	bool track_remainders;
 	enum pointer_curve pointer_curve;
 	uint16_t pointer_curve_deadzone;
 	uint16_t pointer_curve_accel_multiplier;
@@ -49,32 +54,6 @@ static int32_t clamp_to_i16(int64_t value)
 	}
 
 	return (int32_t)value;
-}
-
-static int32_t scale_value(struct input_event *event, const struct pointer_speed_config *cfg,
-			   struct zmk_input_processor_state *state)
-{
-	uint32_t div = cfg->one_x_divisor;
-	if (div == 0U) {
-		div = 1U;
-	}
-
-	uint32_t speed_q16 = zmk_pointing_speed_get_multiplier_q16(ZMK_POINTING_SPEED_TARGET_POINTER);
-	int64_t divisor = (int64_t)div * ZMK_POINTING_SPEED_Q16_SCALE;
-	int64_t value_mul =
-		(int64_t)event->value * (int64_t)cfg->one_x_multiplier * (int64_t)speed_q16;
-
-	if (state != NULL && state->remainder != NULL) {
-		value_mul += *state->remainder;
-	}
-
-	int64_t scaled = value_mul / divisor;
-
-	if (state != NULL && state->remainder != NULL) {
-		*state->remainder = value_mul - (scaled * divisor);
-	}
-
-	return clamp_to_i16(scaled);
 }
 
 static int32_t apply_pointer_curve(int32_t value, const struct pointer_speed_config *cfg)
@@ -115,9 +94,11 @@ static int pointer_speed_handle_event(const struct device *dev, struct input_eve
 				      struct zmk_input_processor_state *state)
 {
 	const struct pointer_speed_config *cfg = dev->config;
+	struct pointer_speed_data *data = dev->data;
 
 	ARG_UNUSED(param1);
 	ARG_UNUSED(param2);
+	ARG_UNUSED(state);
 
 	if (event->type != INPUT_EV_REL) {
 		return ZMK_INPUT_PROC_CONTINUE;
@@ -129,7 +110,12 @@ static int pointer_speed_handle_event(const struct device *dev, struct input_eve
 		if (zmk_drag_scroll_is_enabled()) {
 			break;
 		}
-		event->value = scale_value(event, cfg, state);
+		unsigned int axis = event->code == INPUT_REL_X ? 0 : 1;
+		struct zmk_pointing_accumulator *accumulator = cfg->track_remainders
+			? &data->accumulator[axis] : NULL;
+		event->value = zmk_pointing_scale_q16(event->value, cfg->one_x_multiplier,
+			cfg->one_x_divisor, zmk_pointing_speed_get_gain(ZMK_POINTING_SPEED_TARGET_POINTER),
+			accumulator);
 		event->value = apply_pointer_curve(event->value, cfg);
 		break;
 	}
@@ -156,8 +142,10 @@ static int pointer_speed_init(const struct device *dev)
 }
 
 #define POINTER_SPEED_PROCESSOR_INST(n)                                                            \
+	static struct pointer_speed_data pointer_speed_data_##n;                                   \
 	static const struct pointer_speed_config pointer_speed_config_##n = {                       \
 		.initial_speed_position = DT_INST_PROP(n, initial_speed_position),                 \
+		.track_remainders = DT_INST_PROP(n, track_remainders),                               \
 		.pointer_curve = DT_INST_ENUM_IDX(n, pointer_curve),                               \
 		.pointer_curve_deadzone = DT_INST_PROP(n, pointer_curve_deadzone),                 \
 		.pointer_curve_accel_multiplier = DT_INST_PROP(n, pointer_curve_accel_multiplier), \
@@ -168,7 +156,8 @@ static int pointer_speed_init(const struct device *dev)
 		.min_percent = DT_INST_PROP(n, min_percent),                                       \
 		.max_percent = DT_INST_PROP(n, max_percent),                                       \
 	};                                                                                         \
-	DEVICE_DT_INST_DEFINE(n, pointer_speed_init, NULL, NULL, &pointer_speed_config_##n,        \
+	DEVICE_DT_INST_DEFINE(n, pointer_speed_init, NULL, &pointer_speed_data_##n,                  \
+			      &pointer_speed_config_##n,                                                     \
 			      POST_KERNEL, CONFIG_KERNEL_INIT_PRIORITY_DEFAULT,                     \
 			      &pointer_speed_driver_api);
 

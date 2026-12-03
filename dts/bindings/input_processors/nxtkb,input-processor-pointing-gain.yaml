@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+
+description: Apply the active output's pointer or scroll gain. Use one instance per listener.
+
+compatible: "nxtkb,input-processor-pointing-gain"
+
+include: ip_zero_param.yaml

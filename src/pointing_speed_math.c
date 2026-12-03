@@ -6,6 +6,24 @@
 
 #include <zmk/pointing_speed_math.h>
 
+int32_t zmk_pointing_scale_q16(int32_t delta, uint32_t multiplier, uint32_t divisor,
+			      struct zmk_pointing_gain gain, struct zmk_pointing_accumulator *accumulator)
+{
+	int64_t denominator = (int64_t)(divisor == 0 ? 1 : divisor) * ZMK_POINTING_SPEED_Q16_SCALE;
+	int64_t numerator = (int64_t)delta * multiplier * gain.multiplier;
+	if (accumulator && accumulator->gain.endpoint == gain.endpoint &&
+	    accumulator->gain.multiplier == gain.multiplier) {
+		numerator += accumulator->remainder;
+	}
+	int64_t scaled = numerator / denominator;
+
+	if (accumulator) {
+		accumulator->gain = gain;
+		accumulator->remainder = numerator % denominator;
+	}
+	return scaled > INT16_MAX ? INT16_MAX : scaled < INT16_MIN ? INT16_MIN : (int32_t)scaled;
+}
+
 #define POINTER_MAX_4X_STEP_Q16 67378U
 #define SCROLL_MAX_10X_STEP_Q16 68625U
 

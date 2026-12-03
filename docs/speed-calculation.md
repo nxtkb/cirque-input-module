@@ -57,9 +57,10 @@ The runtime multiplier is stored as fixed-point Q16.16 internally, so the real
 denominator is `one-x-divisor * 65536`. Integer division truncates toward zero.
 If a divisor is configured as `0`, the processor treats it as `1`.
 
-When `track-remainders` is enabled, fractional movement is carried into later
-events through `remainder`. Without it, any fractional part from integer
-division is discarded.
+With `track-remainders` enabled, the Cirque processors keep signed, wide
+remainders for each axis. Native wheel events and converted drag-scroll events
+keep separate remainders. Changing the output or its gain resets the fraction
+carried from the previous event.
 
 The lower half of the position range is linear:
 
@@ -78,6 +79,45 @@ The upper half uses built-in exponential curves for the common `4x` pointer and
 enabled, runtime pointer and scroll speeds are saved per selected ZMK endpoint:
 USB has one state and each BLE profile has its own state. Saved and configured
 positions are clamped to `0..100`; runtime adjustments clamp at the ends.
+
+## Sharing Runtime Speed With Other Inputs
+
+Use one `nxtkb,input-processor-pointing-gain` instance per listener that emits
+relative pointer or wheel events. For ZMK mouse keys, attach an instance to
+each of `mmv_input_listener` and `msc_input_listener`. The gain processor scales
+relative X/Y and wheel events with the corresponding speed and passes buttons
+through unchanged. It keeps fractional movement per axis and does not require
+a Cirque device. The existing pointer and drag-scroll processors already apply
+the gains to their listener.
+
+```dts
+/ {
+    mouse_move_gain: mouse_move_gain {
+        compatible = "nxtkb,input-processor-pointing-gain";
+        #input-processor-cells = <0>;
+    };
+};
+
+&mmv_input_listener {
+    input-processors = <&mouse_move_gain>;
+};
+```
+
+`CONFIG_NXTKB_POINTING_SETTINGS=y` enables the optional encrypted BLE settings
+service on the central. Service UUID `ba3c4e55-8e0d-4820-b06f-a2396c100070` has
+one characteristic with the same UUID ending in `0071`. This is an optional
+NXTKB extension. Clients can discover support through the service UUID. Firmware
+without the service still supports any speed controls already in its keymap.
+
+Version 1 reads a three-byte header (version, transport, zero-based BLE profile)
+followed by current, minimum and maximum percentages for pointer and then
+scroll, as little-endian unsigned 16-bit values. Transport IDs are 0 for no
+output, 1 for USB and 2 for BLE. A write sends the same header, both observed
+percentages, and both requested percentages. Writes require Studio unlock and are accepted
+only for the observed active output and speeds. A successful update is stored
+through the existing `pointing_speed_v3/state` record. Upgrades and downgrades
+between builds with the same output layout keep the existing positions and
+overrides.
 
 ## Pointer Processor
 
