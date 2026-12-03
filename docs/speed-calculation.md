@@ -75,10 +75,11 @@ The upper half uses built-in exponential curves for the common `4x` pointer and
 50..100: 1.0x -> max-percent
 ```
 
-`initial-speed-position = <50>` is the fallback boot position. When settings are
-enabled, runtime pointer and scroll speeds are saved per selected ZMK endpoint:
-USB has one state and each BLE profile has its own state. Saved and configured
-positions are clamped to `0..100`; runtime adjustments clamp at the ends.
+`initial-speed-position = <50>` is the factory position. With settings enabled,
+the keyboard saves a device-wide default and independent pointer and scroll
+overrides for USB and each Bluetooth profile. An output inherits each speed
+without an override. The reset behavior clears the current output's override
+for its target. Saved and configured positions are clamped to `0..100`.
 
 ## Sharing Runtime Speed With Other Inputs
 
@@ -104,20 +105,41 @@ the gains to their listener.
 ```
 
 `CONFIG_NXTKB_POINTING_SETTINGS=y` enables the optional encrypted BLE settings
-service on the central. Service UUID `ba3c4e55-8e0d-4820-b06f-a2396c100070` has
-one characteristic with the same UUID ending in `0071`. This is an optional
-NXTKB extension. Clients can discover support through the service UUID. Firmware
-without the service still supports any speed controls already in its keymap.
+service on the central. This is an optional NXTKB extension. Clients can
+discover support through service UUID `ba3c4e55-8e0d-4820-b06f-a2396c100070`.
+Firmware without the service still supports any speed controls in its keymap.
 
-Version 1 reads a three-byte header (version, transport, zero-based BLE profile)
+The legacy characteristic ending in `0071` reads a three-byte header
+(version 1, transport, zero-based Bluetooth profile)
 followed by current, minimum and maximum percentages for pointer and then
 scroll, as little-endian unsigned 16-bit values. Transport IDs are 0 for no
 output, 1 for USB and 2 for BLE. A write sends the same header, both observed
 percentages, and both requested percentages. Writes require Studio unlock and are accepted
-only for the observed active output and speeds. A successful update is stored
-through the existing `pointing_speed_v3/state` record. Upgrades and downgrades
-between builds with the same output layout keep the existing positions and
-overrides.
+only for the observed active output and speeds.
+
+The directory characteristic ending in `0072` uses little-endian integers.
+The read header contains version 2, a USB-present flag, the Bluetooth profile
+count, the active transport and profile, and a 32-bit settings revision.
+It is followed by four 16-bit limits (pointer min/max, scroll min/max), two
+16-bit defaults (pointer and scroll), then five bytes for each supported output
+(USB first if present, followed by Bluetooth profiles in order). Each entry
+contains a mask (bit 0 overrides pointer and bit 1 overrides scroll) and the two
+effective percentages as 16-bit values. The revision is repeated at the end so
+a client can discard an inconsistent long read.
+
+A directory write contains version 2, the target transport and profile, the
+replacement override mask, the observed 32-bit revision, and two 16-bit speed
+percentages. Transport 0 targets the defaults with profile 0 and mask 3.
+A zero mask restores inheritance for both speeds on an output. Writes require
+Studio unlock and reject stale revisions. Editing an output leaves the keyboard
+on its current connection.
+
+The new `pointing_speed_v4/state` record keeps stable slots for the defaults,
+USB and each Bluetooth profile. Earlier `pointing_speed_v3/state` values are
+read on upgrade when the USB transport configuration is unchanged. Explicit
+multipliers and positions that differed from the factory position become
+overrides. New slots inherit the defaults. The legacy record remains available
+to older firmware after a downgrade.
 
 ## Pointer Processor
 
